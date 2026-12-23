@@ -4,7 +4,7 @@ rem Needs Inno Setup 6 (iscc on PATH) and the GitHub CLI (gh) to fetch the bundl
 setlocal
 set NoDefaultCurrentDirectoryInExePath=
 cd /d "%~dp0"
-set VER=1.2.2
+set VER=1.3.0
 rem The release exe is built into dist\build, so a copy running from app\ doesn't get in the way.
 if not exist ..\dist\build mkdir ..\dist\build
 call ..\app\build.bat ..\dist\build\DS4Native.exe || exit /b 1

@@ -19,6 +19,10 @@ One C++ file, Win32 and GDI+, no .NET or other runtime.
   it manages, and shows them again when it exits.
 - Rumble from games is passed through, with a strength setting.
 - Stick and trigger dead zones; PS presses Guide.
+- Bluetooth poll rate, per controller: how often the DualShock 4 sends its state, 1 to 16 ms
+  (4 ms, 250 Hz, by default). Faster means less input delay; if the Bluetooth adapter can't keep
+  up (lost reports show in the signal bar), a slower rate is steadier. While sound or the headset
+  mic is on, the controller picks its own rate to fit around the audio.
 - DualShock 4 v1 and v2, over Bluetooth, USB or Sony's wireless adapter; several at once, each with
   its own tab and its own settings (remembered per controller).
 - Other controllers too: any generic USB or Bluetooth HID gamepad (8BitDo pads in DirectInput
@@ -38,11 +42,22 @@ One C++ file, Win32 and GDI+, no .NET or other runtime.
 - A small 3D preview under it showing the controller's raw rotation (from its gyro), nudged left,
   right, up and down, and closer or further, as the controller is accelerated. Double-click it to
   level it again.
-- Battery, with an estimate of how long it will last (learned from how fast your controller drains),
-  and a signal bar for Bluetooth: Windows doesn't report a classic Bluetooth device's signal
-  strength, so it shows the share of the controller's reports that actually arrive.
+- Battery, with an estimate of how long it will last. The DualShock 4 only reports its level in
+  8 steps, so the estimate times the steps themselves: it knows your controller's drain from the
+  second step down (within about an hour), and remembers it for the next charges. There's also
+  a signal bar for Bluetooth: Windows doesn't report a classic Bluetooth device's signal
+  strength, so it shows the share of the controller's reports that actually arrive, and under it
+  how often they arrive.
 - The window's taskbar button shows the selected controller's battery as its progress bar: green,
   yellow under 35 %, red under 15 %.
+- An input history under the controller, like a fighting game's training mode: every change of
+  direction (d-pad, or the left stick pushed past half way) or buttons, newest on the left, with
+  how many frames (at 60 a second, up to 99) it was held; under 2 frames in tenths, and in yellow
+  under one, where a game might miss it. Letting go of buttons isn't an entry, as in games.
+- **Driver status** shows the input delay over the last second: how often reports arrive, how
+  much later than its quickest the Bluetooth or USB link delivered them (from the controller's own
+  report timestamps; the link's fixed delay can't be measured), and how long DS4-Native takes to
+  pass a report on to the Xbox controller.
 - Switching a controller to an Xbox controller lights a green X that glows out from behind it.
   The stick and trigger values under the controller stay put as they change, and the "Cross → A"
   hints only show while it's actually an Xbox controller.
@@ -109,7 +124,8 @@ One C++ file, Win32 and GDI+, no .NET or other runtime.
   to mute or unmute.
 
 **Stream overlay (Spout2)**
-- The live controller preview, ambilight included, on a transparent background, as a
+- The live controller preview, ambilight included, with the input history underneath, on a
+  transparent background, as a
   [Spout2](https://spout.zeal.co/) source named "DS4-Native" for OBS and other streaming or VJ
   software: 1440×1260 at up to 60 fps, with room around the controller for its glow to fade out.
 - Turn on **Stream overlay** at the bottom of the window. It keeps going with the window closed and
@@ -119,7 +135,7 @@ One C++ file, Win32 and GDI+, no .NET or other runtime.
 - Light on the CPU: a frame that would look the same as the last isn't drawn or sent, so a
   controller lying still costs nothing.
 
-<p align="center"><img src="docs/overlay.png" width="560" alt="The stream overlay: the controller and its glow on a transparent background"></p>
+<p align="center"><img src="docs/overlay.png" width="560" alt="The stream overlay: the controller and its glow, with the input history underneath, on a transparent background"></p>
 
 ## Install
 

@@ -62,7 +62,7 @@
                         "version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
 static const wchar_t kAppName[] = L"DS4-Native";
-static const wchar_t kVersion[] = L"1.2.2";
+static const wchar_t kVersion[] = L"1.3.0";
 static const wchar_t kRegKey[]  = L"Software\\DS4Native";
 static const wchar_t kRunKey[]  = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 static const UINT WM_TRAY     = WM_APP + 1;
@@ -82,6 +82,7 @@ enum Setting {
     S_TPMOUSE, S_TPSPLIT, S_TPTWO, S_TPSCROLL, S_TPSPEED,       // the touchpad as a mouse
     S_AUDIO, S_AUDIOOUT, S_AUDIOVOL,                            // sound to the controller (Bluetooth)
     S_TPTAP, S_TPVOLUME, S_MIC,
+    S_POLL,                                                     // Bluetooth report interval asked for, ms
     S_COUNT
 };
 enum LightMode { LIGHT_BATTERY, LIGHT_COLOUR, LIGHT_RAINBOW, LIGHT_CHROMA, LIGHT_OFF, LIGHT_COUNT };
@@ -91,10 +92,10 @@ static const wchar_t* const kSettingNames[S_COUNT] = {
     L"Emulate", L"Hide", L"Rumble", L"TouchpadBack", L"PsGuide", L"IdleSleep", L"Motion",
     L"Light", L"Hue", L"Brightness", L"DeadLeft", L"DeadRight", L"DeadTrigger", L"RumbleGain", L"RainbowSpeed",
     L"TouchMouse", L"TouchSplit", L"TouchTwoFinger", L"TouchScroll", L"TouchSpeed",
-    L"Audio", L"AudioOut", L"AudioVolume", L"TouchTap", L"TouchVolume", L"Mic",
+    L"Audio", L"AudioOut", L"AudioVolume", L"TouchTap", L"TouchVolume", L"Mic", L"PollMs",
 };
 static const int kSettingDefaults[S_COUNT] = { 1, 1, 1, 1, 1, 0, 1, LIGHT_BATTERY, 210, 40, 8, 8, 0, 100, 25,
-                                               0, 1, TWO_RIGHT, 1, 50, 0, AUDIO_JACK, 70, 0, 0, 0 };
+                                               0, 1, TWO_RIGHT, 1, 50, 0, AUDIO_JACK, 70, 0, 0, 0, 4 };
 static const wchar_t* const kTwoFingerNames[TWO_COUNT] = { L"Right click", L"Middle click" };
 
 // Switch settings: title and detail.
@@ -523,7 +524,26 @@ struct GenericLayout {
     std::wstring fields;                    // what it reports, for Driver status
 };
 
+// Input history, as in fighting games' training modes: each change of direction or buttons,
+// with when it started. dir is in numpad notation (8 up, 6 right, 5 neutral, 1 down-left).
+struct InputEntry { BYTE dir = 5; DWORD buttons = 0; double start = 0; };     // start: PreciseMs()
+
+// Milliseconds on the high-resolution clock (GetTickCount64 only moves every ~15.6 ms: a whole
+// frame, too coarse to time inputs by).
+static double PreciseMs() {
+    static LARGE_INTEGER freq;
+    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    return t.QuadPart * 1000.0 / freq.QuadPart;
+}
+static const int kHistoryLen = 32;
+
 struct Pad {
+    InputEntry history[kHistoryLen];    // under lock: a ring, historyCount entries ever
+    unsigned historyCount = 0;
+    int stickSector = -1;               // the pad's thread: the left stick's last direction (hysteresis)
+    DWORD heldButtons = 0;              // the pad's thread: the buttons the history last saw held
     std::wstring path, instanceId, serial, name;
     USHORT pid = 0, vid = 0;
     bool   bluetooth = false, dongle = false, fake = false;
@@ -558,6 +578,11 @@ struct Pad {
     std::atomic<int> link{-1};          // % of the controller's reports that arrived (last ~2 s), -1 unknown
     std::atomic<unsigned> crcBad{0};    // reports dropped as corrupted
     std::atomic<int> reportRate{0};     // reports a second
+    // Input delay, over the last second (ms, -1 unknown): the time between reports; how much later
+    // than its quickest the link delivered them (from the controller's own report timestamps:
+    // the link's own fixed delay can't be measured, only how much more it sometimes takes); and
+    // how long DS4-Native took from a report's arrival to the Xbox controller's update.
+    std::atomic<float> delayEvery{-1}, delayLink{-1}, delayLinkMax{-1}, delayApp{-1}, delayAppMax{-1};
     // The input report interval asked for (output report byte 1). 4 normally; 0 while sound
     // plays: the controller then fits its reports into what the link has left (measured: at 4,
     // ~5-9% of reports were lost with sound on; at 0, none).
@@ -579,6 +604,45 @@ static void LoadPadSettings(Pad* p) {
     for (int i = 0; i < S_COUNT; i++) p->set[i] = (int)RegGet(p->serial.c_str(), kSettingNames[i], kSettingDefaults[i]);
     p->set[S_LIGHTMODE] = min(p->set[S_LIGHTMODE].load(), (int)LIGHT_COUNT - 1);
     if (g_testMic) p->set[S_MIC] = 1;
+}
+
+// The history's view of a state: a direction from the d-pad, or else the left stick pushed past
+// about half way (8 ways, with some give at the edges so a stick held still doesn't flicker),
+// and the buttons, the triggers counting once pressed a third of the way.
+static const DWORD kDpadBits = B_UP | B_DOWN | B_LEFT | B_RIGHT;
+static void RecordInput(Pad* p, const PadState& s, double now) {     // under p->lock
+    int dx = ((s.buttons & B_RIGHT) ? 1 : 0) - ((s.buttons & B_LEFT) ? 1 : 0);
+    int dy = ((s.buttons & B_UP) ? 1 : 0) - ((s.buttons & B_DOWN) ? 1 : 0);
+    float fx = (s.lx - 127.5f) / 127.5f, fy = (127.5f - s.ly) / 127.5f;
+    float mag = sqrtf(fx * fx + fy * fy);
+    if (mag > (p->stickSector >= 0 ? 0.42f : 0.55f)) {
+        float a = atan2f(fy, fx) / (kPi / 4);               // in eighths of a turn, 0 = right
+        int sector = ((int)floorf(a + 0.5f) + 8) % 8;
+        if (p->stickSector >= 0) {                          // stay put within 7 degrees of the old one's edge
+            float off = fabsf(fmodf(a - p->stickSector + 12, 8.0f) - 4);
+            if (off < 0.5f + 7.0f / 45) sector = p->stickSector;
+        }
+        p->stickSector = sector;
+    } else p->stickSector = -1;
+    if (!dx && !dy && p->stickSector >= 0) {
+        static const int sx[8] = { 1, 1, 0, -1, -1, -1, 0, 1 }, sy[8] = { 0, 1, 1, 1, 0, -1, -1, -1 };
+        dx = sx[p->stickSector]; dy = sy[p->stickSector];
+    }
+    InputEntry e;
+    e.dir = (BYTE)(5 + 3 * dy + dx);
+    DWORD was = p->heldButtons;             // (the triggers let go a little below where they count)
+    e.buttons = (s.buttons & ~(kDpadBits | B_L2 | B_R2)) | (s.l2 > ((was & B_L2) ? 60 : 85) ? B_L2 : 0)
+              | (s.r2 > ((was & B_R2) ? 60 : 85) ? B_R2 : 0);
+    e.start = now;
+    p->heldButtons = e.buttons;
+    // As in fighting games, an entry is a new press or a new direction: letting go of buttons
+    // isn't one (two released together never come up on the same report, which would otherwise
+    // leave an entry for the one let go last).
+    if (p->historyCount) {
+        const InputEntry& last = p->history[(p->historyCount - 1) % kHistoryLen];
+        if (last.dir == e.dir && !(e.buttons & ~was)) return;
+    }
+    p->history[p->historyCount++ % kHistoryLen] = e;
 }
 
 static void SavePadSettings(Pad* p) {
@@ -2191,6 +2255,7 @@ static DWORD WINAPI OutputThread(LPVOID param) {
     if (!timer) timer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
     PadOutput sent{};
     bool everSent = false, disarmAudio = false;
+    int pollSent = -1;                      // the report interval last asked for
     int armedOut = -1, armedVolume = -1;    // what the sound was switched on with (-1: not on)
     bool micArm = false, micDisarm = false; // the microphone's on / off still to be sent
     ULONGLONG lastWrite = 0;
@@ -2241,13 +2306,13 @@ static DWORD WINAPI OutputThread(LPVOID param) {
             micArm = wantMic;
             micDisarm = !wantMic;
             if (!wantMic && micout::g_owner == p) micout::g_owner = nullptr;
-            if (!p->pollFixed) p->poll = wantMic || p->audioOn ? 0 : 4;
+
         }
         out.mic = p->micOn ? (micArm ? 1 : 2) : micDisarm ? 3 : 0;
         bool wantAudio = p->bluetooth && p->ready && p->set[S_AUDIO] && audio::g_running;
         if (wantAudio != p->audioOn) {
             p->audioOn = wantAudio;
-            if (!p->pollFixed) p->poll = wantAudio || p->micOn ? 0 : 4;    // sent with the report below
+
             if (wantAudio) {
                 padAudio.reader.started = false;
                 padAudio.sbc.Reset();
@@ -2268,11 +2333,15 @@ static DWORD WINAPI OutputThread(LPVOID param) {
             armedOut = armedVolume = -1;
             if (disarmAudio) out.audio = 3;
         }
+        // The report interval asked for: the setting; 0 while sound or the mic is on (the
+        // controller then fits its reports around the audio).
+        if (!p->pollFixed) p->poll = p->audioOn || p->micOn ? 0 : max(1, min(16, p->set[S_POLL].load()));
         int mode = p->set[S_LIGHTMODE];
         bool rumbleChanged = everSent && (out.weak != sent.weak || out.strong != sent.strong);
         ULONGLONG gap = rumbleChanged || arming ? 10 : p->audioOn ? 50 : mode == LIGHT_RAINBOW || mode == LIGHT_CHROMA ? 25 : 10;
         bool keepMic = p->micOn && now - lastWrite >= 33;       // the mic switches itself off without these
-        if (p->ready && (!everSent || arming || keepMic || memcmp(&out, &sent, sizeof(out))) && (keepMic || now - lastWrite >= gap)) {
+        if (p->ready && (!everSent || arming || keepMic || p->poll != pollSent || memcmp(&out, &sent, sizeof(out))) && (keepMic || now - lastWrite >= gap)) {
+            pollSent = p->poll;
             bool ok = WriteOutput(p, out);
             if (ok && out.audio == 3) disarmAudio = false;
             if (ok && out.mic == 1) micArm = false;
@@ -2397,10 +2466,16 @@ static void UpdateTouchVolume(Pad* p, TouchVolume& v, const PadState& s, DWORD b
         if (s.touch[i]) { v.x[i] = s.tx[i]; v.y[i] = s.ty[i]; }
     }
 }
-// ---- battery life: the trend over this charge, counted in hours the controller was on (as
-// in the Magic Mouse app): it starts from a typical drain (a DS4 lasts ~6 hours) or the rate
-// learned on earlier charges, and moves to the measured one as the level drops. Kept per
-// controller across restarts.
+// ---- battery life, counted in hours the controller was on. A DualShock 4 only reports its
+// level in 8 steps (12.5 % each, ~35 minutes apart), so a straight trend over the level takes
+// hours to settle. Instead:
+//  - the moments the level drops to a new low are exact: from one to the next is a whole step,
+//    so the drain is known from the second drop on (within the first hour or so);
+//  - before that, the time already spent in a step bounds it: a step lasts at least as long as
+//    the controller has been on without dropping (since the last drop, or since it started
+//    counting, which was somewhere inside a step);
+//  - what was measured is remembered across charges (weighted by how long it was measured) and
+//    is where the next charge starts from, instead of the typical ~5 hours.
 
 struct BatterySample { float hours; int level; };
 
@@ -2408,10 +2483,12 @@ struct BatteryLife {
     std::vector<BatterySample> samples;
     double hours = 0;                   // time on, this charge
     double learned = 0;                 // hours per %, from earlier charges (0: none yet)
+    double learnedHours = 0;            // ... measured over this many hours
     ULONGLONG tick = 0;
     bool charging = false;
 };
-static const double kTypicalHoursPerPercent = 0.06, kPriorWeightHours = 0.5, kSureAfterHours = 0.5;
+static const double kTypicalHoursPerPercent = 0.05;    // a DualShock 4 lasts ~5 hours
+static const double kTypicalWeightHours = 0.3, kLearnedWeightCap = 4, kSureAfterHours = 0.5;
 
 static void SaveBatteryLife(Pad* p, const BatteryLife& b) {
     std::wstring key = std::wstring(kRegKey) + L"\\" + p->serial;
@@ -2428,14 +2505,54 @@ static void LoadBatteryLife(Pad* p, BatteryLife& b) {
         b.samples.assign(saved, saved + size / sizeof(BatterySample));
     if (!b.samples.empty()) b.hours = b.samples.back().hours;
     b.learned = RegGet(p->serial.c_str(), L"BatteryMinutesPerTenPercent", 0) / 600.0;
+    b.learnedHours = RegGet(p->serial.c_str(), L"BatteryLearnedMinutes", 0) / 60.0;
+    if (b.learned > 0 && b.learnedHours <= 0) b.learnedHours = 1;     // (learned before this was kept)
+}
+
+// What this charge has measured: the drops to a new low, the first and last of them, and the
+// smallest drop (the size of a step).
+struct BatteryTrend {
+    double firstAt = -1, lastAt = -1;   // hours
+    int firstLevel = 0, lastLevel = 0, low = 0;
+    int step = 0;                       // smallest drop seen (0: none yet)
+};
+
+static BatteryTrend TrendOf(const BatteryLife& b) {
+    BatteryTrend t;
+    if (b.samples.empty()) return t;
+    t.low = b.samples.front().level;
+    for (const BatterySample& s : b.samples) {
+        if (s.level >= t.low) continue;     // (the level bounces back up a step now and then)
+        int drop = t.low - s.level;
+        if (!t.step || drop < t.step) t.step = drop;
+        if (t.firstAt < 0) { t.firstAt = s.hours; t.firstLevel = s.level; }
+        t.lastAt = s.hours;
+        t.lastLevel = s.level;
+        t.low = s.level;
+    }
+    return t;
+}
+
+// The drain measured this charge goes into what's remembered (when it ends: charging, or
+// found charged elsewhere).
+static void CommitBatteryLife(Pad* p, BatteryLife& b) {
+    BatteryTrend t = TrendOf(b);
+    double span = t.lastAt - t.firstAt;
+    if (t.firstAt < 0 || span <= 0.05 || t.firstLevel <= t.lastLevel) return;
+    double measured = span / (t.firstLevel - t.lastLevel);
+    b.learned = b.learned > 0 ? (b.learned * b.learnedHours + measured * span) / (b.learnedHours + span) : measured;
+    b.learnedHours = min(kLearnedWeightCap * 3, b.learnedHours + span);
+    RegPut(p->serial.c_str(), L"BatteryMinutesPerTenPercent", (DWORD)(b.learned * 600));
+    RegPut(p->serial.c_str(), L"BatteryLearnedMinutes", (DWORD)(b.learnedHours * 60));
 }
 
 static void UpdateBatteryLife(Pad* p, BatteryLife& b, const PadState& s, ULONGLONG now) {
     if (s.battery < 0 || (b.tick && now - b.tick < 1000)) return;
+    bool first = !b.tick;
     double dt = b.tick ? min((now - b.tick) / 3600000.0, 5.0 / 3600) : 0;
     b.tick = now;
     if (s.charging) {                       // a new charge starts the trend again
-        if (!b.charging) { b.samples.clear(); b.hours = 0; SaveBatteryLife(p, b); }
+        if (!b.charging) { CommitBatteryLife(p, b); b.samples.clear(); b.hours = 0; SaveBatteryLife(p, b); }
         b.charging = true;
         p->minutesLeft = -1;
         return;
@@ -2443,22 +2560,83 @@ static void UpdateBatteryLife(Pad* p, BatteryLife& b, const PadState& s, ULONGLO
     b.charging = false;
     b.hours += dt;
     int level = s.battery;
-    if (!b.samples.empty() && level >= b.samples.back().level + 25) { b.samples.clear(); b.hours = 0; }   // charged elsewhere
+    // Charged elsewhere, or used without DS4-Native since (its level then dropped in no time here).
+    if (!b.samples.empty() && (level >= b.samples.back().level + 25 || (first && level != b.samples.back().level))) {
+        CommitBatteryLife(p, b);
+        b.samples.clear();
+        b.hours = 0;
+    }
     if (b.samples.empty() || level != b.samples.back().level || b.hours - b.samples.back().hours >= 0.25) {
         b.samples.push_back({ (float)b.hours, level });
-        if (b.samples.size() > 64) b.samples.erase(b.samples.begin());
-        double span = b.hours - b.samples.front().hours, drop = b.samples.front().level - level;
-        if (span >= 1 && drop >= 20) {      // remembered for the next charges
-            b.learned = span / drop;
-            RegPut(p->serial.c_str(), L"BatteryMinutesPerTenPercent", (DWORD)(b.learned * 600));
-        }
+        if (b.samples.size() > 64) b.samples.erase(b.samples.begin() + 1);    // (keeps where it started)
         SaveBatteryLife(p, b);
     }
+
+    BatteryTrend t = TrendOf(b);
+    int step = t.step ? t.step : (p->generic ? 10 : 12);
     double prior = b.learned > 0 ? b.learned : kTypicalHoursPerPercent;
-    double span = b.hours - b.samples.front().hours, drop = max(0, b.samples.front().level - level);
-    double perHour = (drop + kPriorWeightHours / prior) / (span + kPriorWeightHours);
-    p->minutesLeft = (int)(level / perHour * 60);
-    p->estimateSure = span >= kSureAfterHours;
+    double priorWeight = b.learned > 0 ? min(kLearnedWeightCap, b.learnedHours) : kTypicalWeightHours;
+    double span = t.firstAt >= 0 ? t.lastAt - t.firstAt : 0;
+    double perPercent = prior;              // hours per %
+    if (span > 0 && t.firstLevel > t.lastLevel)
+        perPercent = (prior * priorWeight + span / (t.firstLevel - t.lastLevel) * span) / (priorWeight + span);
+    // A step lasts at least as long as one has been seen to last so far.
+    double sinceDrop = t.lastAt >= 0 ? b.hours - t.lastAt : 0;
+    double beforeDrop = (t.firstAt >= 0 ? t.firstAt : b.hours) - b.samples.front().hours;
+    perPercent = max(perPercent, max(sinceDrop, beforeDrop) * 1.05 / step);
+    // Left: the level's worth, less the part of this step already used (half a step if unknown).
+    int low = min(level, t.low);
+    double used = t.lastAt >= 0 ? sinceDrop : step * perPercent / 2;
+    double left = max(low * perPercent - used, 5.0 / 60);
+    p->minutesLeft = (int)(left * 60);
+    p->estimateSure = span >= kSureAfterHours || b.learnedHours >= 1;
+}
+
+// ---- input delay (see Pad::delayEvery), over 1-second blocks.
+struct DelayMeter {
+    double blockStart = 0, lastArrival = 0;
+    double gapSum = 0; int gaps = 0;
+    double appSum = 0, appMax = 0; int apps = 0;
+    // The controller's clock against ours: arrival minus the report's own time is the delay
+    // plus a fixed offset; its smallest value (this block and the last) is the quickest report.
+    bool haveStamp = false;
+    int lastStamp = 0;
+    double device = 0;                  // ms on the controller's clock
+    double quickest = 1e300, quickestBefore = 1e300;
+    double lateSum = 0, lateMax = 0; int lates = 0;
+};
+
+static void MeasureDelay(Pad* p, DelayMeter& m, double arrived, int stamp, double appMs) {
+    if (m.lastArrival && arrived - m.lastArrival < 100) { m.gapSum += arrived - m.lastArrival; m.gaps++; }
+    m.lastArrival = arrived;
+    m.appSum += appMs; m.apps++;
+    m.appMax = max(m.appMax, appMs);
+    if (stamp >= 0) {
+        double step = ((stamp - m.lastStamp) & 0xFFFF) * (16.0 / 3) / 1000;   // 5.33 us units, wraps every ~350 ms
+        if (!m.haveStamp || step <= 0 || step > 300) {      // (a long gap: the clocks are matched again)
+            m.haveStamp = true;
+            m.device = 0;
+            m.quickest = m.quickestBefore = 1e300;
+        } else m.device += step;
+        m.lastStamp = stamp;
+        double offset = arrived - m.device;
+        m.quickest = min(m.quickest, offset);
+        double late = offset - min(m.quickest, m.quickestBefore);
+        m.lateSum += late; m.lates++;
+        m.lateMax = max(m.lateMax, late);
+    }
+    if (!m.blockStart) m.blockStart = arrived;
+    if (arrived - m.blockStart < 1000) return;
+    p->delayEvery = m.gaps ? (float)(m.gapSum / m.gaps) : -1.0f;
+    p->delayApp = m.apps ? (float)(m.appSum / m.apps) : -1.0f;
+    p->delayAppMax = (float)m.appMax;
+    p->delayLink = m.lates ? (float)(m.lateSum / m.lates) : -1.0f;
+    p->delayLinkMax = m.lates ? (float)m.lateMax : -1.0f;
+    m.blockStart = arrived;
+    m.gapSum = m.appSum = m.appMax = m.lateSum = m.lateMax = 0;
+    m.gaps = m.apps = m.lates = 0;
+    m.quickestBefore = m.quickest;
+    m.quickest = 1e300;
 }
 
 static DWORD WINAPI PadThread(LPVOID param) {
@@ -2489,6 +2667,7 @@ static DWORD WINAPI PadThread(LPVOID param) {
         SbcDecoder micDecoder;
         BatteryLife batteryLife;
         LoadBatteryLife(p, batteryLife);
+        DelayMeter delay;
         ULONGLONG batteryAsked = 0;         // generic pads with the battery in a feature report
         int genericBattery = -1;
         // Link quality: the reports' own counter says how many were sent; the share that
@@ -2517,6 +2696,7 @@ static DWORD WINAPI PadThread(LPVOID param) {
                 if (GetOverlappedResult(p->h, &ov, &n, FALSE)) got = true;
                 else failed = true;
             }
+            double arrived = PreciseMs();
             ULONGLONG now = GetTickCount64();
             bool synced = true;
             PadState next = state;
@@ -2624,6 +2804,7 @@ static DWORD WINAPI PadThread(LPVOID param) {
                         state = next;
                         AcquireSRWLockExclusive(&p->lock);
                         p->state = state;
+                        RecordInput(p, state, arrived);
                         ReleaseSRWLockExclusive(&p->lock);
                         p->seq++;
                     }
@@ -2634,6 +2815,12 @@ static DWORD WINAPI PadThread(LPVOID param) {
                         vigem_target_x360_update(g_vigem, p->target,
                                                  ToXbox(p, sent_, (hold | psHeld | touchHold) & ~(now < guideUntil ? B_PS : 0)));
                     }
+                    int stamp = -1;                 // the DualShock's report timestamp (5.33 us units)
+                    if (!p->generic && next.imu) {
+                        const BYTE* d = buf[0] >= 0x11 ? buf.data() + 2 : buf.data();
+                        stamp = d[10] | (d[11] << 8);
+                    }
+                    MeasureDelay(p, delay, arrived, stamp, PreciseMs() - arrived);
                 }
             }
 
@@ -2821,7 +3008,7 @@ static void ScanPads() {
 
 namespace gp = Gdiplus;
 
-static const int kClientW = 1100, kClientH = 700;
+static const int kClientW = 1100, kClientH = 726;
 static const int kMargin = 24, kSideW = 272, kTabsH = 48, kHeaderH = 76, kFooterH = 72;
 static const int kRowH = 58, kSwitchW = 46, kSwitchH = 28, kSliderRowH = 52;
 static double g_dpi = 1.0;
@@ -3087,8 +3274,9 @@ static const SliderDef kSliders[] = {
     { S_RAINBOW, L"Rainbow speed", 1, 100, 1, L"" },
     { S_TPSPEED, L"Cursor speed", 10, 100, 5, L"%" },
     { S_AUDIOVOL, L"Volume", 0, 100, 5, L"%" },
+    { S_POLL, L"Bluetooth poll rate", 1, 16, 1, L" ms" },
 };
-enum { SLIDER_TPSPEED = 7, SLIDER_AUDIOVOL = 8 };
+enum { SLIDER_TPSPEED = 7, SLIDER_AUDIOVOL = 8, SLIDER_POLL = 9 };
 
 static const wchar_t* ToggleTitle(int setting, bool detail) {
     for (const auto& t : kToggleText) if (t.setting == setting) return detail ? t.detail : t.title;
@@ -3138,6 +3326,7 @@ static void DrawSliderRow(gp::Graphics& g, gp::RectF r, int id, bool on) {
     Pad* selected = SelectedPad();
     if (d.setting == S_RAINBOW) swprintf_s(value, L"%.1f s a turn", 100.0 / v);
     else if (d.setting == S_AUDIOVOL && selected && selected->audioMuted) wcscpy_s(value, L"Muted");
+    else if (d.setting == S_POLL) swprintf_s(value, L"%d ms (%d Hz)", v, 1000 / v);
     else swprintf_s(value, L"%d%s", v, d.unit);
     Label(g, value, g_fonts.caption, sub, gp::RectF(r.X + r.Width - S(16) - S(90), r.Y + S(8), S(90), S(18)), gp::StringAlignmentFar);
     gp::RectF track(r.X + S(18), r.Y + S(35), r.Width - S(36), S(4));
@@ -4233,8 +4422,11 @@ static void DrawSignal(gp::Graphics& g, float x, float top, const Pad* pad) {
     else swprintf_s(text, L"%d%%", link);
     float tx = x + 4 * (bw + gap) + S(4);
     Label(g, text, g_fonts.section, p.text, gp::RectF(tx, top, S(60), h));
-    const wchar_t* word = bars == 4 ? L"Strong signal" : bars == 3 ? L"Good signal" : bars == 2 ? L"Weak signal"
-                        : bars == 1 ? L"Poor signal" : L"Signal";
+    // Under it, how often reports arrive (the last second).
+    wchar_t word[48];
+    float every = pad->delayEvery;
+    if (every > 0) swprintf_s(word, L"Every %.1f ms", every);
+    else wcscpy_s(word, L"Signal");
     Label(g, word, g_fonts.caption, p.subtext, gp::RectF(x - S(4), top + h + S(9), S(110), S(18)));
 }
 
@@ -4610,6 +4802,126 @@ static const ULONGLONG kMapShowMs = 1500, kSearchDotMs = 400;
 
 static void UpdateTaskbarBattery(bool force);
 
+// ---- input history: a row under the controller, newest on the left, each entry its frame
+// count (60 a second, up to 99), its direction and its buttons, fading out to the right.
+
+static const ULONGLONG kHistoryCountMs = 99 * 1000 / 60 + 50;      // the newest entry's count stops at 99
+
+static void DrawHistoryArrow(gp::Graphics& g, float cx, float cy, float r, int dir, gp::Color colour) {
+    gp::SolidBrush brush(colour);
+    if (dir == 5) { float d = r * 0.32f; g.FillEllipse(&brush, cx - d, cy - d, d * 2, d * 2); return; }
+    int dx = (dir - 1) % 3 - 1, dy = (dir - 1) / 3 - 1;             // dy: +1 up
+    float a = atan2f(-(float)dy, (float)dx), c = cosf(a), sn = sinf(a);
+    static const float shape[7][2] = { { -0.8f, -0.2f }, { 0.05f, -0.2f }, { 0.05f, -0.62f }, { 0.85f, 0 },
+                                       { 0.05f, 0.62f }, { 0.05f, 0.2f }, { -0.8f, 0.2f } };
+    gp::PointF pts[7];
+    for (int i = 0; i < 7; i++) {
+        float x = shape[i][0] * r, y = shape[i][1] * r;
+        pts[i] = gp::PointF(cx + x * c - y * sn, cy + x * sn + y * c);
+    }
+    g.FillPolygon(&brush, pts, 7);
+}
+
+// One button's mark, starting at x; returns its width.
+static float DrawHistoryButton(gp::Graphics& g, float x, float cy, DWORD bit, bool generic, int alpha, bool measure) {
+    const Palette& p = Pal();
+    float r = S(9);
+    int symbol = -1;
+    gp::Color colour;
+    const wchar_t* letter = nullptr;
+    switch (bit) {
+    case B_CROSS:    symbol = 2; colour = generic ? kPadA : kCross;    letter = L"A"; break;
+    case B_CIRCLE:   symbol = 1; colour = generic ? kPadB : kCircle;   letter = L"B"; break;
+    case B_SQUARE:   symbol = 3; colour = generic ? kPadX : kSquare;   letter = L"X"; break;
+    case B_TRIANGLE: symbol = 0; colour = generic ? kPadY : kTriangle; letter = L"Y"; break;
+    }
+    if (symbol >= 0) {
+        if (measure) return r * 2;
+        gp::SolidBrush fill(WithAlpha(colour, alpha));
+        g.FillEllipse(&fill, x, cy - r, r * 2, r * 2);
+        float mx = x + r;
+        if (generic) {
+            Label(g, letter, g_fonts.tiny, WithAlpha(kWhite, alpha), gp::RectF(x, cy - r, r * 2, r * 2),
+                  gp::StringAlignmentCenter, gp::StringAlignmentCenter);
+            return r * 2;
+        }
+        gp::Pen pen(WithAlpha(kWhite, alpha), S(1.6f));
+        pen.SetLineJoin(gp::LineJoinRound);
+        pen.SetStartCap(gp::LineCapRound);
+        pen.SetEndCap(gp::LineCapRound);
+        float s = r * 0.42f;
+        switch (symbol) {
+        case 0: { gp::PointF tri[3] = { { mx, cy - s * 1.1f }, { mx + s * 1.15f, cy + s * 0.8f }, { mx - s * 1.15f, cy + s * 0.8f } };
+                  g.DrawPolygon(&pen, tri, 3); break; }
+        case 1: g.DrawEllipse(&pen, mx - s, cy - s, s * 2, s * 2); break;
+        case 2: g.DrawLine(&pen, mx - s, cy - s, mx + s, cy + s); g.DrawLine(&pen, mx + s, cy - s, mx - s, cy + s); break;
+        case 3: g.DrawRectangle(&pen, mx - s * 0.9f, cy - s * 0.9f, s * 1.8f, s * 1.8f); break;
+        }
+        return r * 2;
+    }
+    const wchar_t* name = L"";
+    switch (bit) {
+    case B_L1: name = generic ? L"LB" : L"L1"; break;
+    case B_R1: name = generic ? L"RB" : L"R1"; break;
+    case B_L2: name = generic ? L"LT" : L"L2"; break;
+    case B_R2: name = generic ? L"RT" : L"R2"; break;
+    case B_L3: name = generic ? L"LS" : L"L3"; break;
+    case B_R3: name = generic ? L"RS" : L"R3"; break;
+    case B_SHARE:   name = generic ? L"View" : L"Share"; break;
+    case B_OPTIONS: name = generic ? L"Menu" : L"Options"; break;
+    case B_PS:      name = generic ? L"Guide" : L"PS"; break;
+    case B_TOUCH:   name = L"Pad"; break;
+    }
+    float w = S(10) + wcslen(name) * S(6.2f);
+    if (measure) return w;
+    gp::RectF pill(x, cy - S(8), w, S(16));
+    FillRound(g, pill, S(8), WithAlpha(Mix(p.body, p.text, 0.18f), alpha));
+    Label(g, name, g_fonts.tiny, WithAlpha(p.text, alpha), pill, gp::StringAlignmentCenter, gp::StringAlignmentCenter);
+    return w;
+}
+
+static void DrawInputHistory(gp::Graphics& g, gp::RectF area, const InputEntry* entries, int count, bool generic, double now) {
+    const Palette& p = Pal();
+    static const DWORD kOrder[] = { B_CROSS, B_CIRCLE, B_SQUARE, B_TRIANGLE, B_L1, B_R1, B_L2, B_R2, B_L3, B_R3,
+                                    B_SHARE, B_OPTIONS, B_PS, B_TOUCH };
+    float cy = area.Y + area.Height / 2, x = area.X, right = area.X + area.Width;
+    gp::Pen divider(WithAlpha(p.line, 255), S(1));
+    for (int i = 0; i < count; i++) {          // entries[0] is the newest
+        const InputEntry& e = entries[i];
+        float w = S(22) + S(4) + S(18);
+        for (DWORD bit : kOrder) if (e.buttons & bit) w += S(3) + DrawHistoryButton(g, 0, 0, bit, generic, 0, true);
+        if (x + w > right) break;
+        int alpha = (int)(255 * (1 - 0.8f * (x - area.X) / area.Width));
+        if (i == 0) FillRound(g, gp::RectF(x - S(6), area.Y, w + S(12), area.Height), S(8), p.card);
+        // How long it was held, in 60 fps frames: tenths under 2 frames, and under one frame in
+        // yellow, since a game may then never see it, or see it in the same frame as the next.
+        double end = i == 0 ? now : entries[i - 1].start;
+        double frames = min(99.0, max(0.0, (end - e.start) * 60 / 1000));
+        wchar_t count_[8];
+        if (frames < 1.95) swprintf_s(count_, L"%.1f", frames);
+        else swprintf_s(count_, L"%d", (int)(frames + 0.5));
+        gp::Color countColour = frames < 0.95 && i > 0 ? kBatteryYellow : p.subtext;
+        Label(g, count_, g_fonts.tiny, WithAlpha(countColour, alpha), gp::RectF(x, area.Y, S(22), area.Height),
+              gp::StringAlignmentFar, gp::StringAlignmentCenter);
+        float bx = x + S(26);
+        DrawHistoryArrow(g, bx + S(9), cy, S(9), e.dir, WithAlpha(p.text, e.dir == 5 ? alpha / 2 : alpha));
+        bx += S(18);
+        for (DWORD bit : kOrder) if (e.buttons & bit) bx += S(3) + DrawHistoryButton(g, bx + S(3), cy, bit, generic, alpha, false);
+        x += w + S(12);
+        if (i + 1 < count && x < right) {
+            divider.SetColor(WithAlpha(p.line, alpha));
+            g.DrawLine(&divider, x - S(6), area.Y + S(7), x - S(6), area.Y + area.Height - S(7));
+        }
+    }
+}
+
+// The pad's history, newest first; returns how many entries. The caller holds the pad's lock.
+static int CopyHistory(const Pad* pad, InputEntry (&out)[kHistoryLen]) {
+    int n = (int)min(pad->historyCount, (unsigned)kHistoryLen);
+    for (int i = 0; i < n; i++) out[i] = pad->history[(pad->historyCount - 1 - i) % kHistoryLen];
+    return n;
+}
+
 static void PaintWindow(HWND hwnd, HDC target) {
     UpdateTaskbarBattery(false);
     RECT rc;
@@ -4640,9 +4952,12 @@ static void PaintWindow(HWND hwnd, HDC target) {
         }
 
         PadState s;
+        InputEntry history[kHistoryLen];    // newest first
+        int historyN = 0;
         if (pad) {
             AcquireSRWLockShared(&pad->lock);
             s = pad->state;
+            historyN = CopyHistory(pad, history);
             ReleaseSRWLockShared(&pad->lock);
             g_paintedSeq = pad->seq;
             g_paintedState = s;
@@ -4671,7 +4986,7 @@ static void PaintWindow(HWND hwnd, HDC target) {
         float sideW = S(kSideW);
         float lx = m, rx = w - m - sideW;
         float cxl = lx + sideW + m, cxr = rx - m;
-        float bandH = S(150);               // under the controller: the motion preview, then the values
+        float bandH = S(176);               // under the controller: the motion preview, the values, the input history
         gp::RectF centre(cxl, top, cxr - cxl, bottom - top - bandH);
         PadLayout layout = LayoutPad(centre);
         gp::RectF preview(layout.X(500) - S(125), layout.Y(612), S(250), S(112));
@@ -4730,7 +5045,7 @@ static void PaintWindow(HWND hwnd, HDC target) {
 
         // Columns, centred vertically on the taller (right) one.
         float rightH = S(24) + S(kSliderRowH) * kTuningSliders + S(20) + S(24) + S(34) + S(10) + S(kSliderRowH) * 3;
-        float leftH = S(34) + S(10) + S(kRowH) * kEmulationCount + S(kSliderRowH);    // the Emulation tab, the tallest
+        float leftH = S(34) + S(10) + S(kRowH) * kEmulationCount + S(kSliderRowH) * 2;    // the Emulation tab, the tallest
         float y0 = top + max(0.0f, (bottom - top - max(leftH, rightH)) / 2);
 
         // Left column: Emulation, Touchpad and Sound, one at a time.
@@ -4740,7 +5055,7 @@ static void PaintWindow(HWND hwnd, HDC target) {
         gp::Pen line(p.line, S(1));
         auto separator = [&](float at) { g.DrawLine(&line, lx + S(16), at, lx + sideW, at); };
         if (g_leftTab == 0) {
-            FillRound(g, gp::RectF(lx, y, sideW, S(kRowH) * kEmulationCount + S(kSliderRowH)), S(12), p.card);
+            FillRound(g, gp::RectF(lx, y, sideW, S(kRowH) * kEmulationCount + S(kSliderRowH) * 2 - S(8)), S(12), p.card);
             for (int i = 0; i < kEmulationCount; i++) {
                 int setting = kEmulationToggles[i];
                 if (i) separator(y);
@@ -4758,7 +5073,10 @@ static void PaintWindow(HWND hwnd, HDC target) {
                     DrawSliderRow(g, gp::RectF(lx, y - S(8), sideW, S(kSliderRowH)), SLIDER_RUMBLE, live && !pad->generic && pad->set[S_RUMBLE]);
                     y += S(kSliderRowH) - S(8);
                 }
-            }        } else if (g_leftTab == 1) {
+            }
+            separator(y);                   // how often the controller reports, over Bluetooth
+            DrawSliderRow(g, gp::RectF(lx, y, sideW, S(kSliderRowH)), SLIDER_POLL, live && !pad->generic && pad->bluetooth);
+        } else if (g_leftTab == 1) {
             bool touch = live && !pad->generic;     // generic pads have no touchpad
             bool mouse = touch && pad->set[S_TPMOUSE];
             FillRound(g, gp::RectF(lx, y, sideW, S(kRowH) * 5 + S(kSliderRowH)), S(12), p.card);
@@ -4899,6 +5217,7 @@ static void PaintWindow(HWND hwnd, HDC target) {
                 Label(g, g_mapText.c_str(), g_fonts.big, WithAlpha(p.text, alpha), gp::RectF(infoX, ty + S(20), infoW, S(26)),
                       gp::StringAlignmentCenter);
             }
+            DrawInputHistory(g, gp::RectF(infoX + S(6), ty + S(52), infoW - S(12), S(30)), history, historyN, pad->generic, PreciseMs());
         } else {
             Label(g, L"Hold PS + Share to pair over Bluetooth, or plug in a cable", g_fonts.caption, p.subtext,
                   gp::RectF(infoX, preview.Y + S(40), infoW, S(18)), gp::StringAlignmentCenter);
@@ -5034,8 +5353,11 @@ static std::wstring StatusText() {
                        s.accel[2], s.gyro[0], s.gyro[1], s.gyro[2], s.lin[0], s.lin[1], s.lin[2]);
             text += line;
         }
-        if (!p->generic) { swprintf_s(line, L"     link: %d%% of reports arrive, %d reports/s (interval setting %d), %u corrupted dropped\n", p->link.load(),
-                   p->reportRate.load(), p->poll.load(), p->crcBad.load()); text += line; }
+        if (!p->generic) { swprintf_s(line, L"     link: %d%% of reports arrive, %d reports/s (interval setting %d), %u corrupted dropped\n"
+                                            L"     delay: a report every %.1f ms, the link +%.1f ms on average (at most +%.1f), DS4-Native %.2f ms (at most %.2f)\n",
+                   p->link.load(),
+                   p->reportRate.load(), p->poll.load(), p->crcBad.load(), p->delayEvery.load(), p->delayLink.load(),
+                   p->delayLinkMax.load(), p->delayApp.load(), p->delayAppMax.load()); text += line; }
         if (p->set[S_MIC]) {
             swprintf_s(line, L"     mic: %s, headset mic %s, %u frames, %u unreadable, %u echo skipped, target 0x%02X, output %s (0x%08lX)\n",
                        p->micOn ? L"on" : L"off", s.mic ? L"plugged in" : L"not plugged in", p->micFrames.load(),
@@ -5226,6 +5548,11 @@ static int Animating() {
     ULONGLONG now = GetTickCount64();
     if (now - g_mapTick < kMapShowMs + 100 || now < pad->testUntil + 100 || pad->rumbleStrong || pad->rumbleWeak) return PAINT_NOW;
     if (g_xFlashTick && now - g_xFlashTick < kXFlashMs + 50) return PAINT_NOW;
+    double newest = 0;                      // the input history's newest entry counts its frames
+    AcquireSRWLockShared(&pad->lock);
+    if (pad->historyCount) newest = pad->history[(pad->historyCount - 1) % kHistoryLen].start;
+    ReleaseSRWLockShared(&pad->lock);
+    if (newest && PreciseMs() - newest < kHistoryCountMs) return PAINT_NOW;
     for (int slot = 0; slot <= kSlotSpout; slot++) {
         if (g_knob[slot] != (ToggleValue(slot) ? 1.0f : 0.0f)) return PAINT_NOW;
     }
@@ -5547,6 +5874,30 @@ static void OverlayPart(int part, LONGLONG& since) {
     since = now;
 }
 
+// The input history under the overlay's controller, on a dark (or light) strip of its own so it
+// reads on any picture behind it.
+static const float kOverlayHistoryScale = 1.5f;     // of the window's row at 100 % display scaling
+static void DrawOverlayHistory(gp::Graphics& g, const PadLayout& L, const InputEntry* entries, int count, bool generic) {
+    if (!count) return;
+    double windowDpi = g_dpi;
+    gp::Font* windowFont = g_fonts.tiny;
+    g_dpi = kOverlayHistoryScale;           // the row is drawn in S() units and the tiny font
+    static gp::Font* font = new gp::Font(L"Segoe UI Semibold", S(10), gp::FontStyleRegular, gp::UnitPixel);
+    g_fonts.tiny = font;
+    float w = 1300 * L.scale, h = S(30);
+    gp::RectF row((kOverlayW - w) / 2, L.y0 + 690 * L.scale, w, h);
+    gp::RectF strip(row.X - S(12), row.Y - S(5), row.Width + S(24), row.Height + S(10));
+    gp::Color back = Pal().bg;
+    gp::LinearGradientBrush fade(gp::RectF(strip.X - 1, strip.Y, strip.Width + 2, strip.Height), WithAlpha(back, 225), WithAlpha(back, 165),
+                                 gp::LinearGradientModeHorizontal);
+    gp::GraphicsPath path;
+    RoundPath(path, strip, S(12));
+    g.FillPath(&fade, &path);
+    DrawInputHistory(g, row, entries, count, generic, PreciseMs());
+    g_fonts.tiny = windowFont;
+    g_dpi = windowDpi;
+}
+
 static gp::Bitmap* RenderOverlay() {
     LONGLONG tick = OverlayTick();
     static gp::Bitmap* image;
@@ -5563,6 +5914,8 @@ static gp::Bitmap* RenderOverlay() {
         if (pad) {
             AcquireSRWLockShared(&pad->lock);
             PadState s = pad->state;
+            InputEntry history[kHistoryLen];
+            int historyN = CopyHistory(pad, history);
             ReleaseSRWLockShared(&pad->lock);
             PadLayout L;
             L.scale = min(kOverlayW / (1000 + 6 * kOverlayReach), kOverlayH / (640 + 6 * kOverlayReach));
@@ -5577,6 +5930,7 @@ static gp::Bitmap* RenderOverlay() {
             DrawAmbient(og, L, (float)kOverlayW, (float)kOverlayH, overlayField);
             OverlayPart(1, tick);
             DrawPad(og, L, s, PadLight(pad, s.battery), 1);
+            DrawOverlayHistory(og, L, history, historyN, pad->generic);
             og.Flush(gp::FlushIntentionSync);
             OverlayPart(2, tick);
             g_overlayDrawing = false;
@@ -5600,6 +5954,8 @@ struct OverlayLook {
     float spot[ARRAYSIZE(kGlowSpots)], finger[2], fingerU[2], fingerV[2], ring, split;
     int ringStyle;
     bool touchSplit, touchRight;
+    unsigned historyCount;                  // the input history: its entries, and the newest one's
+    int newestTenths;                       // frame count as shown (in tenths of a frame)
     ULONGLONG moving;                       // the ring's breathing or pulse: a new look every frame
 };
 
@@ -5615,7 +5971,13 @@ static void SendOverlay() {
     if (pad) {
         AcquireSRWLockShared(&pad->lock);
         PadState s = pad->state;
+        look.historyCount = pad->historyCount;
+        double newest = pad->historyCount ? pad->history[(pad->historyCount - 1) % kHistoryLen].start : 0;
         ReleaseSRWLockShared(&pad->lock);
+        if (newest) {
+            double frames = min(99.0, max(0.0, (PreciseMs() - newest) * 60 / 1000));
+            look.newestTenths = frames < 1.95 ? (int)(frames * 10 + 0.5) : (int)(frames + 0.5) * 10;
+        }
         if (!IsWindowVisible(g_window) || IsIconic(g_window)) {   // the window animates these while it's open (not minimised)
             UpdateAmbient(s, true);
             float splitGoal = pad->set[S_TPMOUSE] && pad->set[S_TPSPLIT] ? 1.0f : 0.0f;
@@ -5850,11 +6212,25 @@ static void AddDemoPad() {
     }
     if (GetEnvironmentVariableW(L"DS4NATIVE_BATTERY", level, 16)) p->state.battery = _wtoi(level);
     if (GetEnvironmentVariableW(L"DS4NATIVE_CHARGING", level, 16)) p->state.charging = true;
+    {   // a quarter-circle forward and punch, then what it holds now (oldest first, in frames)
+        double t = PreciseMs() - 40 * 1000.0 / 60;
+        struct { BYTE dir; DWORD buttons; float frames; } moves[] = {
+            { 5, 0, 30 }, { 2, 0, 6 }, { 3, 0, 4 }, { 6, B_SQUARE, 5 }, { 5, 0, 18 }, { 4, B_L2, 12 }, { 8, B_TRIANGLE | B_R1, 7 },
+            { 5, 0, 22 }, { 6, 0, 2 }, { 5, 0, 1.4f }, { 2, 0, 1 }, { 3, 0, 0.3f }, { 3, B_TRIANGLE, 8 }, { 5, 0, 40 } };
+        for (auto& m : moves) t -= m.frames * 1000.0 / 60;
+        for (auto& m : moves) {
+            InputEntry e; e.dir = m.dir; e.buttons = m.buttons; e.start = t;
+            p->history[p->historyCount++ % kHistoryLen] = e;
+            t += m.frames * 1000.0 / 60;
+        }
+        RecordInput(p, p->state, PreciseMs() - 40 * 1000.0 / 60);
+    }
     p->state.imu = true;
     float dq[4] = { 0.96f, 0.12f, 0.18f, -0.1f }, dn = sqrtf(dq[0] * dq[0] + dq[1] * dq[1] + dq[2] * dq[2] + dq[3] * dq[3]);
     for (int i = 0; i < 4; i++) p->state.q[i] = dq[i] / dn;
     p->state.oriented = true;
     p->minutesLeft = 260;
+    p->delayEvery = 3.9f; p->delayLink = 1.2f; p->delayLinkMax = 6.1f; p->delayApp = 0.06f; p->delayAppMax = 0.2f;
     p->link = 96;
     p->player = 0;
     p->ready = true;
@@ -5992,7 +6368,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
         gp::GdiplusShutdown(token);
         return ok ? 0 : 1;
     }
-    if (!wcscmp(cmdLine, L"/exit")) {       // (the installer) close a running copy the normal way, so it
+    std::wstring arg = cmdLine;             // (some launchers add spaces around it)
+    while (!arg.empty() && iswspace(arg.back())) arg.pop_back();
+    while (!arg.empty() && iswspace(arg.front())) arg.erase(arg.begin());
+    if (arg == L"/exit") {                  // (the installer) close a running copy the normal way, so it
         HWND tray = FindWindowW(L"DS4NativeTray", nullptr);    // shows the controllers it hid again
         if (!tray) return 0;
         DWORD pid = 0;
